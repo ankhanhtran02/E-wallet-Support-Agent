@@ -1,6 +1,7 @@
-.venv/
-.tools/
-__pycache__/
-.pytest_cache/
 .env
+.pytest_cache/
+.tools/
+.venv/
+__pycache__/
+results/preflight/
 results/smoke/

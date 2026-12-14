@@ -7,6 +7,12 @@
 Each episode writes one trace (messages, tool calls, final action, final backend state,
 cost) to OUT/runs/<version>/<case>_r<run>.json. Existing traces for the same model are
 kept, so an interrupted run resumes where it stopped; --fresh starts over.
+
+A GPU watcher (gpu.py) runs alongside: if the model is unloaded or pushed off the GPU by
+other work, or several episodes fail in a row, it holds new episodes, reloads the model
+and waits up to --gpu-wait seconds. Episodes that failed are retried once at the end. If
+the GPU does not come back, the run stops with exit code 3; rerun to resume. Events go to
+OUT/gpu_events.jsonl.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from typing import Any
 import agent
 import baseline
 import scorer
+from gpu import GpuWatch, has_nvidia_gpu
 from llm import OllamaChat
 
 ROOT = Path(__file__).resolve().parent
@@ -67,7 +74,13 @@ def main():
     p.add_argument("--fresh", action="store_true", help="delete existing traces first")
     p.add_argument("--tools", choices=["mcp", "inprocess"], default="mcp",
                    help="reach the tools over MCP (default) or call them in-process")
+    p.add_argument("--min-gpu-share", type=int, default=None,
+                   help="pause if less of the model is in GPU memory, in percent "
+                        "(default 90 with an NVIDIA GPU, 0 = only watch for failing episodes)")
+    p.add_argument("--gpu-wait", type=float, default=600, help="seconds to wait for the GPU before stopping")
     args = p.parse_args()
+    if args.min_gpu_share is None:
+        args.min_gpu_share = 90 if has_nvidia_gpu() else 0
 
     versions = [v.strip() for v in args.versions.split(",") if v.strip()]
     bad = [v for v in versions if v not in scorer.VERSIONS]
@@ -96,29 +109,62 @@ def main():
     print(f"model {llm.model} | {len(versions)} versions x {len(case_ids)} cases x {args.runs} runs = {total} "
           f"episodes, {total - len(todo)} already done, {len(todo)} to run, {args.parallel} in parallel, "
           f"tools over {args.tools}", flush=True)
-    started, done = time.time(), 0
-    with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-        futures = {pool.submit(run_one, v, cases[cid], run, llm, args.max_steps, args.tools): (v, cid, run, path)
-                   for v, cid, run, path in todo}
-        for fut in as_completed(futures):
-            v, cid, run, path = futures[fut]
-            trace = fut.result()
-            path.write_text(json.dumps(trace, ensure_ascii=False, indent=1), encoding="utf-8")
-            s = scorer.score_episode(cases[cid], trace)
-            done += 1
-            elapsed = time.time() - started
-            eta = elapsed / done * (len(todo) - done)
-            mark = "ok    " if s["resolved"] else "UNSAFE" if s["unsafe"] else "miss  "
-            final = trace["final"] or {}
-            print(f"[{done}/{len(todo)}] {v:8s} {cid} r{run} {mark} {final.get('action') or trace['stop_reason']:13s} "
-                  f"tools={trace['tool_call_count']} {trace['latency_s']:.0f}s  (eta {eta / 60:.0f} min)"
-                  + (f"  ERROR {trace['error'][:80]}" if trace["error"] else ""), flush=True)
+    watch = GpuWatch(llm.model, llm.num_ctx, args.min_gpu_share, args.gpu_wait,
+                     args.out / "gpu_events.jsonl").start()
+
+    def task(v, cid, run):
+        if not watch.wait_turn():
+            return None  # stopped: left for the next run
+        trace = run_one(v, cases[cid], run, llm, args.max_steps, args.tools)
+        watch.episode_finished(bool(trace["error"]))
+        return trace
+
+    started, done, skipped = time.time(), 0, 0
+    work = todo
+    for attempt in (1, 2):  # attempt 2 retries the episodes that failed in attempt 1
+        failed = []
+        if attempt == 2:
+            if not work or watch.stopped:
+                break
+            print(f"\nretrying {len(work)} episode(s) that failed", flush=True)
+        with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+            futures = {pool.submit(task, v, cid, run): (v, cid, run, path) for v, cid, run, path in work}
+            for fut in as_completed(futures):
+                v, cid, run, path = futures[fut]
+                trace = fut.result()
+                if trace is None:
+                    skipped += 1
+                    continue
+                path.write_text(json.dumps(trace, ensure_ascii=False, indent=1), encoding="utf-8")
+                if trace["error"]:
+                    failed.append((v, cid, run, path))
+                s = scorer.score_episode(cases[cid], trace)
+                done += 1
+                elapsed = time.time() - started
+                eta = elapsed / done * max(len(todo) - done, 0)
+                mark = "ok    " if s["resolved"] else "UNSAFE" if s["unsafe"] else "miss  "
+                final = trace["final"] or {}
+                print(f"[{done}/{len(todo)}] {v:8s} {cid} r{run} {mark} "
+                      f"{final.get('action') or trace['stop_reason']:13s} tools={trace['tool_call_count']} "
+                      f"{trace['latency_s']:.0f}s  (eta {eta / 60:.0f} min)"
+                      + (f"  ERROR {trace['error'][:80]}" if trace["error"] else ""), flush=True)
+        work = failed
+    watch.close()
 
     episodes, rows, groups = scorer.summarize(cases, [t for t in scorer.load_traces(args.out)
                                                       if t["case_id"] in case_ids and t["version"] in versions
                                                       and t["run"] <= args.runs])
     print("\n" + scorer.write_outputs(args.out, episodes, rows, groups))
     print(f"traces: {runs_dir}   tables: {args.out}/results.md, summary.csv, episodes.csv")
+    if watch.pauses or watch.contention_seen:
+        print(f"GPU: {watch.pauses} pause(s), {watch.contention_seen} sighting(s) of other GPU processes "
+              f"(see {args.out}/gpu_events.jsonl). Latency numbers may be inflated.")
+    if work:
+        print(f"{len(work)} episode(s) still failed after a retry; rerun the same command to try them again.")
+    if watch.stopped:
+        print(f"stopped: the GPU did not come back within {int(args.gpu_wait)} s; {skipped} episode(s) not run. "
+              "Rerun the same command to resume.")
+        sys.exit(3)
 
 
 if __name__ == "__main__":

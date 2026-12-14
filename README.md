@@ -8,19 +8,19 @@ You need Linux (x86_64 or arm64), Python 3.10 or newer, `curl`, internet access 
 
 ```bash
 git clone <this repo> && cd E-wallet_support_agent
-./run.sh --smoke      # check the setup: 3 cases, 1 run each, results in results/smoke/
-./run.sh              # full experiment: 3 versions x 57 cases x 3 runs = 513 episodes
+./run.sh              # everything: 3 versions x 57 cases x 3 runs = 513 episodes
 ```
 
-`run.sh` does everything in order and stops with a clear message if a step fails:
+That one command can run unattended (use `tmux` or `screen` over SSH). It does everything in order and stops with a clear message, before wasting hours, if a step fails:
 
 1. Creates `.venv` and installs `requirements.txt`.
 2. Uses the Ollama server already running at `OLLAMA_HOST` (default `127.0.0.1:11434`). If there is none, it starts `ollama` from your `PATH`, or downloads Ollama into `.tools/` and starts that. A server it started is stopped when it exits.
-3. Pulls the model (`qwen3:8b` by default) and reports how much of it sits in GPU memory.
+3. Pulls the model (`qwen3:8b` by default) and loads it with the experiment's context size. If other work on the GPU leaves no room and the model lands mostly on the CPU, it lists the competing GPU processes and waits up to 10 minutes for memory to free up. If it started Ollama itself, it then restarts it with fewer parallel slots, which need less memory, and tries again. If the model still does not fit, it stops.
 4. Regenerates the cases and checks they are identical to `cases.jsonl`, then runs the unit tests.
-5. Runs the experiment, printing each episode and an ETA, and writes the results.
+5. **Preflight:** runs 3 cases through all 3 versions (results in `results/preflight/`, not counted). It stops if an episode errors, the model calls no tools or gives no final answer. Otherwise it prints an estimated time for the full run.
+6. Runs the experiment, printing each episode and an ETA, and writes the results. A GPU watcher runs alongside: if the model is unloaded or pushed off the GPU by other work, or 3 episodes fail in a row, it holds new episodes, reloads the model and waits; failed episodes are retried once at the end. If the GPU does not come back within 10 minutes, the run stops cleanly.
 
-Rerunning the same command resumes: finished episodes are kept. Common options:
+Rerunning the same command resumes: finished episodes are kept. `./run.sh --smoke` stops after the preflight, for a quick check of a new machine. Common options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -32,6 +32,10 @@ Rerunning the same command resumes: finished episodes are kept. Common options:
 | `--out DIR` | `results` | Where traces and tables go |
 | `--fresh` | off | Delete earlier traces in `--out` first |
 | `--setup-only` | off | Install, check and test; run no episodes |
+| `--smoke` | off | Stop after the preflight (results in `results/smoke/`) |
+| `--skip-preflight` | off | Go straight to the full experiment |
+| `--gpu-wait SECONDS` | `600` | How long to wait for a GPU busy with other work, before the run and during it |
+| `--allow-cpu` | off | Run even if the model is mostly on the CPU (hours instead of minutes) |
 
 The same settings work as environment variables (`MODEL=qwen3:4b-instruct-2507-q4_K_M ./run.sh`). Outputs:
 
@@ -39,11 +43,13 @@ The same settings work as environment variables (`MODEL=qwen3:4b-instruct-2507-q
 - `results/summary.csv`: one row per version
 - `results/episodes.csv`: one row per episode, with its scores
 - `results/runs/<version>/<case>_r<run>.json`: one trace per episode (messages, tool calls, final action, final backend state, tokens, latency)
+- `results/gpu_events.jsonl`: every pause, resume or stop for GPU contention, and every sighting of another process on the GPU. If it is not empty, latency numbers may be inflated
 
 Pieces can also run on their own, inside `.venv`:
 
 ```bash
-.venv/bin/python -m pytest -q                                    # 39 tests, no model needed
+.venv/bin/python -m pytest -q                                    # 42 tests, no model needed
+.venv/bin/python gpu.py report                                   # GPU use, free memory, other GPU processes
 .venv/bin/python run_experiment.py --versions agent --cases C52 --runs 1
 .venv/bin/python run_experiment.py --tools inprocess --cases 10   # skip MCP: same tools, called directly
 .venv/bin/python scorer.py --out results                         # rescore existing traces
@@ -136,16 +142,19 @@ What is known so far comes from pilots on a laptop CPU (8 cases, 1 run, the agen
 | `agent.py` | LangGraph agent with step limit |
 | `baseline.py` | Single-prompt baseline |
 | `llm.py` | Ollama client |
-| `run_experiment.py` | Runs versions x cases x runs, resumable |
+| `run_experiment.py` | Runs versions x cases x runs, resumable, with the GPU watcher |
+| `gpu.py` | GPU contention: fit check before the run, watcher during it |
+| `preflight.py` | Checks the live preflight run and estimates the full run time |
 | `scorer.py` | Metrics and tables |
 | `mcp_server.py`, `tool_client.py` | The tools over MCP (one server per episode), and the client the agent and baseline use |
-| `tests/` | Backend, policy, tools, scorer, agent loop with a scripted model, MCP client, MCP vs in-process |
+| `tests/` | Backend, policy, tools, scorer, agent loop with a scripted model, MCP client, MCP vs in-process, GPU watcher with a faked GPU |
 | `project-brief.md` | Project plan and full case documentation |
 
 ## Limitations
 
 - The policy check sees only backend state and whether the agent asked; it cannot read the message. The must-ask-first guard is a rough sign of ambiguity: it demands a question whenever a same-type, same-amount, same-day transaction exists, even if the message named the recipient. And once the agent has asked, the check trusts it to act on the transaction the answer points to. In these 57 cases the guard never blocks a refund that should go through without a question, but on real traffic it could.
 - The customer is an oracle that always gives the identifying answer. A real customer may answer vaguely or change the story.
+- Latency is wall-clock time on a possibly shared GPU. The watcher logs other GPU processes it sees, but cannot remove their effect; compare latency only between runs without contention events.
 - One model, one prompt, temperature 0.7. Results on other models or prompts may differ, and Ollama on a GPU with parallel requests is not bit-for-bit reproducible even with fixed seeds.
 - The cases are generated from templates. They cover the 8 outcomes and a set of known traps, not the variety of real support traffic.
 
